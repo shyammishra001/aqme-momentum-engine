@@ -1,0 +1,23 @@
+# AlphaPulse India — Streamlit Cloud requirements
+streamlit>=1.40.0
+pandas>=2.2.0
+numpy>=1.26.0
+
+# Market data (primary: INDmoney token, fallback: yfinance / nsepython)
+yfinance>=0.2.50
+nsepython>=0.8.0
+requests>=2.32.0
+
+# Backtest + charts
+plotly>=5.24.0
+scipy>=1.13.0
+
+# News: Google News RSS + NSE corporate announcements
+feedparser>=6.0.11
+lxml>=5.3.0
+
+# GitHub CSV auto-storage (self-learning log)
+PyGithub>=2.4.0
+
+# Misc
+python-dotenv>=1.0.1
