@@ -1,0 +1,17 @@
+# Rename this file to `.gitignore` at the ROOT of your GitHub repo.
+# It guarantees the INDmoney daily code can NEVER be committed by accident.
+
+# INDmoney daily vault (today-only code) — never upload
+.indmoney_token.json
+.indmoney_token.json.tmp
+
+# Streamlit secrets (if you ever create them locally)
+.streamlit/secrets.toml
+
+# Python noise
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# NOTE: signals_log.csv is intentionally NOT ignored — it is the engine's memory.

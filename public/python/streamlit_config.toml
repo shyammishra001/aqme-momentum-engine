@@ -1,0 +1,21 @@
+# Save this file as  .streamlit/config.toml  inside your repository.
+# It gives Streamlit Cloud the same dark quant-terminal theme as the web app.
+
+[theme]
+base = "dark"
+primaryColor = "#f0a52c"
+backgroundColor = "#06090e"
+secondaryBackgroundColor = "#0e141d"
+textColor = "#dde6f0"
+font = "sans serif"
+
+[server]
+headless = true
+runOnSave = true
+maxUploadSize = 10
+
+[browser]
+gatherUsageStats = false
+
+[runner]
+fastReruns = true

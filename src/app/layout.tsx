@@ -1,40 +1,28 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
-import { IBM_Plex_Mono, Instrument_Serif, Space_Grotesk } from "next/font/google";
 import "./globals.css";
-
-const sg = Space_Grotesk({
-  subsets: ["latin"],
-  weight: ["300", "400", "500", "600", "700"],
-  variable: "--font-sg",
-  display: "swap",
-});
-
-const is = Instrument_Serif({
-  subsets: ["latin"],
-  weight: "400",
-  style: ["normal", "italic"],
-  variable: "--font-is",
-  display: "swap",
-});
-
-const ibm = IBM_Plex_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500", "600"],
-  variable: "--font-ibm",
-  display: "swap",
-});
+import { AppShell } from "@/components/AppShell";
 
 export const metadata: Metadata = {
-  title: "AlphaPulse India — 5-Year Backtested Quant & Self-Learning Signal Engine",
+  title: "Autonomous Quant & Telegram Momentum Engine",
   description:
-    "Institutional-grade NSE/BSE research terminal: 5-year rule backtesting, multi-confirmation live signals, GitHub CSV signal log and adaptive self-learning weights for NIFTY 50, BANKNIFTY and FINNIFTY.",
+    "Self-learning NSE/BSE momentum scanner with root-cause research, Telegram push and GitHub CSV persistence.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className={`${sg.variable} ${is.variable} ${ibm.variable}`}>
-      <body className="min-h-screen bg-ink text-bone antialiased">{children}</body>
+    <html lang="en" className="dark">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+          rel="stylesheet"
+        />
+      </head>
+      <body className="min-h-screen antialiased">
+        <AppShell>{children}</AppShell>
+      </body>
     </html>
   );
 }

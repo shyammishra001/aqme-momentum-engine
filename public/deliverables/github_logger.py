@@ -1,40 +1,35 @@
 """
-AlphaPulse India — GitHub CSV auto-storage + self-learning feedback loop
-=======================================================================
-Every generated signal is committed to signals_log.csv inside your GitHub
-repository via PyGithub. A background evaluator marks OPEN signals WIN/LOSS
-against live LTP, and adaptive rule weights are recomputed from the results.
-
-Secrets are never hardcoded — they come from `st.secrets` (Streamlit Cloud)
-or environment variables (local runs).
+AlphaPulse India — GitHub signal logger + adaptive weights (v2)
+================================================================
+* `signals_log.csv` lives in YOUR repo; commits carry row counts + win rate only.
+* The INDmoney daily code is NEVER written here: no token column, no token in
+  commit messages, no token in the CSV payload.
+* Local mirror file keeps history between Streamlit Cloud sleeps.
 """
 from __future__ import annotations
 
-import io
+import base64
 import os
 from datetime import datetime, timezone
 from typing import Callable, Dict, Optional
 
 import pandas as pd
-from github import Github, InputFileContent
-from github.GithubException import GithubException, UnknownObjectException
+import requests
 
 CSV_COLUMNS = [
     "timestamp", "symbol", "direction", "instrument", "entry", "stop_loss",
-    "target1", "target2", "formula", "confidence_score", "status", "reason",
+    "target1", "target2", "formula", "confidence_score", "status", "settled_at",
+    "reason",
 ]
 
-MIN_WIN_RATE = 0.65
-WEIGHT_UP = 0.07      # reward for a WIN
-WEIGHT_DOWN = 0.05    # penalty for a LOSS
-WEIGHT_MIN, WEIGHT_MAX = 0.30, 2.50
+LOCAL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals_log.csv")
 
 
 def _secret(key: str, default: str = "") -> str:
-    """Read from st.secrets first, then environment. Nothing is hardcoded."""
     try:
         import streamlit as st
-        if "secrets" in dir(st) and key in st.secrets:
+
+        if key in st.secrets:
             return str(st.secrets[key])
     except Exception:
         pass
@@ -42,166 +37,164 @@ def _secret(key: str, default: str = "") -> str:
 
 
 class SignalLog:
-    """Commit-safe wrapper around signals_log.csv in a GitHub repository."""
-
-    def __init__(
-        self,
-        token: Optional[str] = None,
-        repo_name: Optional[str] = None,
-        branch: str = "main",
-        path: str = "signals_log.csv",
-    ):
-        self.token = token or _secret("GITHUB_TOKEN")
-        self.repo_name = repo_name or _secret("GITHUB_REPO")
-        self.branch = branch or _secret("GITHUB_BRANCH", "main")
+    def __init__(self, path: str = LOCAL_PATH):
         self.path = path
-        self._repo = None
+        self.token = _secret("GITHUB_TOKEN")
+        self.repo = _secret("GITHUB_REPO")
+        self.branch = _secret("GITHUB_BRANCH", "main")
+        self.csv_path = _secret("GITHUB_CSV_PATH", "signals_log.csv")
+        self.configured = bool(self.token and "/" in self.repo)
         self.last_commit: Optional[str] = None
         self.error: Optional[str] = None
 
-    # ------------------------------------------------------------- plumbing
-    @property
-    def configured(self) -> bool:
-        return bool(self.token and self.repo_name)
+    # ------------------------------------------------------------ local I/O
+    def history(self) -> pd.DataFrame:
+        if os.path.exists(self.path):
+            try:
+                df = pd.read_csv(self.path)
+                for col in CSV_COLUMNS:
+                    if col not in df.columns:
+                        df[col] = ""
+                return df[CSV_COLUMNS]
+            except Exception:
+                return pd.DataFrame(columns=CSV_COLUMNS)
+        return pd.DataFrame(columns=CSV_COLUMNS)
 
-    def repo(self):
-        if not self.configured:
-            raise RuntimeError("GITHUB_TOKEN / GITHUB_REPO not configured (st.secrets)")
-        if self._repo is None:
-            self._repo = Github(self.token).get_repo(self.repo_name)
-        return self._repo
-
-    def _read_sha(self) -> Optional[str]:
-        try:
-            return self.repo().get_contents(self.path, ref=self.branch).sha
-        except UnknownObjectException:
-            return None
-
-    # ----------------------------------------------------------------- read
-    def load(self) -> pd.DataFrame:
-        if not self.configured:
-            return pd.DataFrame(columns=CSV_COLUMNS)
-        try:
-            content = self.repo().get_contents(self.path, ref=self.branch)
-            raw = content.decoded_content.decode("utf-8-sig")
-            df = pd.read_csv(io.StringIO(raw))
-        except UnknownObjectException:
-            return pd.DataFrame(columns=CSV_COLUMNS)
-        except Exception as exc:  # noqa: BLE001
-            self.error = f"read failed: {exc}"
-            return pd.DataFrame(columns=CSV_COLUMNS)
+    def _save(self, df: pd.DataFrame) -> None:
+        df = df.copy()
         for col in CSV_COLUMNS:
             if col not in df.columns:
-                df[col] = None
-        return df[CSV_COLUMNS]
+                df[col] = ""
+        df[CSV_COLUMNS].to_csv(self.path, index=False)
 
-    # --------------------------------------------------------------- write
-    def _write(self, df: pd.DataFrame, message: str) -> bool:
+    def append(self, row: dict) -> pd.DataFrame:
+        df = self.history()
+        clean = {c: row.get(c, "") for c in CSV_COLUMNS}
+        df = pd.concat([df, pd.DataFrame([clean])], ignore_index=True)
+        self._save(df)
+        return df
+
+    def set_status(self, index: int, status: str, settled_at: str) -> None:
+        df = self.history()
+        if 0 <= index < len(df):
+            df.at[df.index[index], "status"] = status
+            df.at[df.index[index], "settled_at"] = settled_at
+            self._save(df)
+
+    # ----------------------------------------------------------- GitHub I/O
+    def _headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def _remote(self):
+        url = f"https://api.github.com/repos/{self.repo}/contents/{self.csv_path}?ref={self.branch}"
+        r = requests.get(url, headers=self._headers(), timeout=20)
+        if r.status_code == 404:
+            return None, None
+        r.raise_for_status()
+        data = r.json()
+        return base64.b64decode(data["content"]).decode("utf-8"), data["sha"]
+
+    def commit(self, df: Optional[pd.DataFrame] = None) -> Optional[str]:
+        """Merge remote + local by (timestamp, symbol) and push. Token never leaves headers."""
         if not self.configured:
-            self.error = "GitHub not configured — log kept in memory only"
-            return False
-        csv = df.to_csv(index=False)
-        sha = self._read_sha()
+            self.error = "GITHUB_TOKEN / GITHUB_REPO not configured — keeping an in-memory log only."
+            return None
+        df = self.history() if df is None else df
         try:
-            if sha:
-                self.repo().update_contents(
-                    self.path, message, csv, sha, branch=self.branch,
-                    committer=None,
-                )
+            remote_text, sha = self._remote()
+            if remote_text:
+                remote = pd.read_csv(pd.io.common.StringIO(remote_text))
+                merged = pd.concat([remote, df], ignore_index=True)
+                merged = merged.drop_duplicates(subset=["timestamp", "symbol"], keep="last")
             else:
-                self.repo().create_file(
-                    self.path, message, csv, branch=self.branch,
-                )
-            self.last_commit = f"{message} @ {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+                merged = df
+            for col in CSV_COLUMNS:
+                if col not in merged.columns:
+                    merged[col] = ""
+            merged = merged[CSV_COLUMNS]
+            settled = merged[merged["status"].isin(["WIN", "LOSS"])]
+            wins = int((settled["status"] == "WIN").sum())
+            rate = (wins / len(settled) * 100) if len(settled) else 0.0
+            message = (
+                f"chore(aqme): signals_log.csv · {len(merged)} rows · "
+                f"win rate {rate:.1f}% · {datetime.now(timezone.utc).strftime('%d-%b %H:%M UTC')}"
+            )
+            body = {
+                "message": message,
+                "content": base64.b64encode(merged.to_csv(index=False).encode()).decode(),
+                "branch": self.branch,
+            }
+            if sha:
+                body["sha"] = sha
+            url = f"https://api.github.com/repos/{self.repo}/contents/{self.csv_path}"
+            r = requests.put(url, headers=self._headers(), json=body, timeout=25)
+            r.raise_for_status()
+            self.last_commit = r.json()["commit"]["sha"][:7]
             self.error = None
-            return True
-        except GithubException as exc:
-            self.error = f"commit failed: {exc.status} {exc.data}"
-            return False
-
-    def append(self, signal: Dict) -> pd.DataFrame:
-        """Commit one freshly generated signal with Status=OPEN."""
-        df = self.load()
-        row = {c: signal.get(c, "") for c in CSV_COLUMNS}
-        row["timestamp"] = signal.get("timestamp") or datetime.now(timezone.utc).isoformat(timespec="seconds")
-        row["status"] = "OPEN"
-        df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-        self._write(df, f"AlphaPulse: log {row['symbol']} {row['direction']} conf={row['confidence_score']}")
-        return df
-
-    def set_status(self, index: int, status: str, closed_at: Optional[str] = None) -> pd.DataFrame:
-        df = self.load()
-        if index in df.index:
-            df.loc[index, "status"] = status
-            if closed_at:
-                df.loc[index, "reason"] = f"{df.loc[index, 'reason']} [closed {closed_at}]"
-            self._write(df, f"AlphaPulse: {df.loc[index, 'symbol']} → {status}")
-        return df
-
-    def history(self) -> pd.DataFrame:
-        return self.load()
+            return self.last_commit
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+            return None
 
 
-# ---------------------------------------------------------- self-learning
-def evaluate_open(
-    df: pd.DataFrame,
-    ltp_lookup: Callable[[str], float],
-    clock: Optional[Callable[[], datetime]] = None,
-) -> pd.DataFrame:
-    """Mark OPEN rows WIN / LOSS by comparing live LTP with SL and Target1."""
-    now = (clock or (lambda: datetime.now(timezone.utc)))().isoformat(timespec="seconds")
-    if df.empty:
-        return df
-    for i, row in df.iterrows():
-        if str(row.get("status", "")).upper() != "OPEN":
+# ------------------------------------------------------------- self-learning
+def evaluate_open(hist: pd.DataFrame, ltp: Callable[[str], float]) -> pd.DataFrame:
+    """Mark OPEN rows WIN/LOSS when live LTP crosses target1 or the stop."""
+    if hist.empty:
+        return hist
+    out = hist.copy()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for i, row in out.iterrows():
+        if str(row.get("status", "OPEN")).upper() != "OPEN":
             continue
         try:
-            ltp = float(ltp_lookup(str(row["symbol"])))
+            price = float(ltp(str(row["symbol"])))
         except Exception:
             continue
-        entry, sl, t1 = float(row["entry"]), float(row["stop_loss"]), float(row["target1"])
-        long = str(row["direction"]).upper().startswith("BULL")
-        hit_sl = (ltp <= sl) if long else (ltp >= sl)
-        hit_t = (ltp >= t1) if long else (ltp <= t1)
-        if hit_sl:
-            df.loc[i, "status"] = "LOSS"
-            df.loc[i, "reason"] = f"{row['reason']} [SL hit @ {ltp} {now}]"
-        elif hit_t:
-            df.loc[i, "status"] = "WIN"
-            df.loc[i, "reason"] = f"{row['reason']} [Target1 hit @ {ltp} {now}]"
-    return df
+        entry = float(row["entry"])
+        t1 = float(row["target1"])
+        sl = float(row["stop_loss"])
+        bull = str(row["direction"]).upper() == "BULLISH"
+        if bull and price >= t1:
+            out.at[i, "status"], out.at[i, "settled_at"] = "WIN", now
+        elif bull and price <= sl:
+            out.at[i, "status"], out.at[i, "settled_at"] = "LOSS", now
+        elif (not bull) and price <= t1:
+            out.at[i, "status"], out.at[i, "settled_at"] = "WIN", now
+        elif (not bull) and price >= sl:
+            out.at[i, "status"], out.at[i, "settled_at"] = "LOSS", now
+    return out
 
 
-def adaptive_weights(
-    df: pd.DataFrame,
-    prior: Optional[Dict[str, float]] = None,
-    backtest_win_rate: Optional[Dict[str, float]] = None,
-) -> Dict[str, float]:
+def adaptive_weights(hist: pd.DataFrame, priors: Optional[Dict[str, float]] = None) -> Dict[str, float]:
     """
-    Continuous learning: formula weight = f(live WIN/LOSS, backtest accuracy).
-    Rules that keep winning gain weight (more signal credit, higher confidence),
-    rules that keep losing are throttled toward WEIGHT_MIN.
+    WIN zyada → weight up, LOSS zyada → weight down (clipped 0.5x – 1.6x).
+    `priors` lets the headless 5-year optimizer seed the loop so the engine
+    keeps learning from backtests WITHOUT ever showing them in the UI.
     """
-    weights: Dict[str, float] = dict(prior or {})
-    if df is None or df.empty:
-        return weights
-    settled = df[df["status"].isin(["WIN", "LOSS"])]
-    for formula, grp in settled.groupby("formula"):
-        wins = int((grp["status"] == "WIN").sum())
-        losses = int((grp["status"] == "LOSS").sum())
-        total = wins + losses
-        live_wr = wins / total if total else 0.5
-        bt = (backtest_win_rate or {}).get(str(formula), 0.65)
-        # Bayesian-ish blend: live evidence shrinks toward the backtest prior
-        blended = (live_wr * total + bt * 6) / (total + 6)
-        delta = (blended - MIN_WIN_RATE) * 2.0
-        base = weights.get(str(formula), 1.0)
-        new = base + WEIGHT_UP if delta > 0 else base - WEIGHT_DOWN
-        weights[str(formula)] = round(max(WEIGHT_MIN, min(WEIGHT_MAX, new)), 3)
+    weights: Dict[str, float] = {}
+    formulas = list(hist["formula"].unique()) if (hist is not None and not hist.empty) else []
+    if priors:
+        formulas = list(set(formulas) | set(priors.keys()))
+    for f in formulas:
+        base = (priors or {}).get(str(f), 1.0)
+        if hist is None or hist.empty:
+            weights[str(f)] = round(float(base), 3)
+            continue
+        sub = hist[hist["formula"] == f]
+        settled = sub[sub["status"].isin(["WIN", "LOSS"])]
+        if settled.empty:
+            weights[str(f)] = round(float(base), 3)
+            continue
+        wr = (settled["status"] == "WIN").mean()
+        weights[str(f)] = round(float(min(1.6, max(0.5, base * (0.5 + wr)))), 3)
     return weights
 
 
-def confidence_with_weights(base: float, formula: str, weights: Dict[str, float]) -> int:
-    """Scale the raw confidence by the learned weight of the firing formula."""
-    w = weights.get(formula, 1.0)
-    return int(max(35, min(98, round(base * (0.75 + 0.25 * min(w, 2.0))))))
+def confidence_with_weights(conf: float, formula: str, weights: Dict[str, float]) -> int:
+    mult = float(weights.get(str(formula), 1.0))
+    return int(max(40, min(97, round(float(conf) * mult))))
